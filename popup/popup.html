@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<!--
+  Recent PDFs toolbar popup for pdfNerd.
+  Lists PDFs recorded by content/web/recent-files.js (chrome.storage.local,
+  key "spdfRecents"). Clicking an entry reopens it in the viewer.
+  No inline script/style: the extension_pages CSP is script-src 'self'.
+-->
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Recent PDFs</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div id="header">
+      <span id="title">Recent PDFs</span>
+      <button id="clearAll" type="button" title="Remove all entries">
+        Clear all
+      </button>
+    </div>
+    <div id="list"></div>
+    <div id="empty" hidden>No recent PDFs yet.</div>
+    <script src="popup.js"></script>
+  </body>
+</html>

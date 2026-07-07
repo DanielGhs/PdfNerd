@@ -1,0 +1,40 @@
+name: tests
+
+# Runs the Playwright E2E suite. MV3 service workers only run in headed
+# Chromium, so the browser runs under Xvfb (a virtual display) on the Linux
+# runner.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium + OS deps
+        run: npx playwright install --with-deps chromium
+
+      # `npm test` runs the Playwright E2E suite. Xvfb gives the headed
+      # browser a display; CI=true makes playwright.config use 2 workers + retries.
+      - name: Run tests
+        run: xvfb-run --auto-servernum -- npm test
+
+      - name: Upload Playwright report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 14

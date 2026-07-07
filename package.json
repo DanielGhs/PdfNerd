@@ -1,0 +1,18 @@
+{
+  "name": "pdfnerd-tests",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dev-only test harness for the pdfNerd extension. Never shipped — not referenced by manifest.json.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "report": "playwright show-report",
+    "pw:install": "playwright install --with-deps chromium"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0",
+    "pdf-lib": "^1.17.1",
+    "typescript": "^5.6.0"
+  }
+}

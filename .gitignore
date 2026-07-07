@@ -1,0 +1,20 @@
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Editor junk
+*.swp
+*~
+
+# Claude Code dev artifacts (not part of the extension)
+.claude/
+
+# Build artifacts (store package)
+*.zip
+
+# Dev-only test harness (never shipped, excluded from the store zip)
+node_modules/
+/test-results/
+/playwright-report/
+/blob-report/
+/.playwright/
