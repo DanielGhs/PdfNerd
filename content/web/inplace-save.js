@@ -389,9 +389,106 @@
     app.download = function () { return app.save(); };
     app.downloadOrSave = function () { return app.save(); };
 
+    setupCopyFolderPathButton();
+
     console.log(
       "[in-place save] enabled \u2014 Ctrl+S writes directly to the chosen file."
     );
+  }
+
+  /* --- "Copy Folder Path" toolbar button --------------------------------- *
+   * Browsers cannot preset the Save dialog's directory, so instead we put
+   * the PDF's own Windows folder path on the clipboard for pasting into the
+   * dialog's "Folder:" field.
+   */
+
+  // The viewer wraps the local file URL, e.g.
+  //   extension://<id>/file:///C:/Users/Daniel%20Ghoussoub/.../report.pdf
+  // (after chromecom's rewriteUrlClosure it may also appear as
+  //   extension://<id>/file:///... , i.e. without the query string).
+  // Extraction steps, per spec:
+  //   1. find "file:///" and keep everything from there on,
+  //   2. drop the filename (everything after the last "/"),
+  //   3. decodeURIComponent() — mandatory: %20 spaces, %EF%BD%9C full-width ｜,
+  //   4. "/" -> "\",
+  //   5. strip the leading "file:///" so the result starts with "C:\".
+  // Returns null when the document is not a local file (http/blob/data...).
+  function getWindowsFolderPath(url) {
+    const href = url === undefined ? window.location.href : url;
+    const idx = href.indexOf("file:///");
+    if (idx === -1) {
+      return null;
+    }
+    let path = href.slice(idx); // file:///C:/.../name.pdf
+    const lastSlash = path.lastIndexOf("/");
+    if (lastSlash === -1) {
+      return null;
+    }
+    path = path.slice(0, lastSlash + 1); // keep the trailing "/" (folder only)
+    try {
+      path = decodeURIComponent(path);
+    } catch (e) {
+      /* malformed escape sequence — use the raw form */
+    }
+    path = path.replace(/\//g, "\\"); // Windows separators
+    // Clean start: drop the "file:\" prefix (formed after the separator swap)
+    // so the result begins with "C:\". The regex also guards against a plain
+    // "file:///" still being present, whichever order is used.
+    path = path.replace(/^file:(\\|\/)+(?=[A-Za-z]:)/, "");
+    return path || null;
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    // Fallback for contexts without the async clipboard API.
+    return new Promise(function (resolve, reject) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.cssText = "position:fixed;top:-100px;opacity:0;";
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try {
+        ok = document.execCommand("copy");
+      } catch (e) {
+        /* no-op */
+      }
+      ta.remove();
+      ok ? resolve() : reject(new Error("execCommand copy failed"));
+    });
+  }
+
+  function setupCopyFolderPathButton() {
+    const btn = document.getElementById("spdfCopyFolderPathButton");
+    if (!btn || btn.__spdfBound) {
+      return;
+    }
+    btn.__spdfBound = true;
+    btn.addEventListener("click", function () {
+      // Prefer the live address bar (it carries the wrapped file:/// URL);
+      // fall back to the original document URL captured at parse time.
+      let folder = getWindowsFolderPath(window.location.href);
+      if (folder === null) {
+        folder = getWindowsFolderPath(docUrl);
+      }
+      if (folder === null) {
+        toast("This PDF has no local folder path to copy.", false);
+        return;
+      }
+      copyText(folder).then(
+        function () {
+          toast(
+            "Folder path copied! Paste it (Ctrl+V) in the Save dialog.",
+            true
+          );
+        },
+        function () {
+          toast("Couldn't copy the folder path to the clipboard.", false);
+        }
+      );
+    });
   }
 
   (function waitForApp() {
