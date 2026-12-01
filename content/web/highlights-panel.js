@@ -85,6 +85,8 @@
     pending: new Map(),
     collapsed: new Set(),
     expanded: new Set(),
+    copied: new Set(),
+    copyTimers: new Map(),
     textCache: new Map(), // pageIndex -> Promise<text items>
     byId: new Map(), // id -> item (current render)
     rowEls: new Map(), // id -> <li> (current render)
@@ -261,7 +263,9 @@
           .join("")
       );
     });
-    return lines.join(" ").replace(/\s+/g, " ").trim();
+    const extracted = lines.join(" ").replace(/\s+/g, " ").trim();
+    // Collapse consecutive repeated words introduced by overlapping text fragments.
+    return extracted.replace(/\b(\w+)(?:\s+\1\b)+/gi, "$1");
   }
 
   function cssColor(c) {
@@ -682,6 +686,16 @@
     select.value = String(item.level);
     row.appendChild(select);
 
+    const copyToggle = document.createElement("button");
+    copyToggle.type = "button";
+    copyToggle.className = "spdf-copy-toggle";
+    const isCopied = state.copied.has(item.id);
+    copyToggle.textContent = isCopied ? "✓" : "o";
+    copyToggle.title = isCopied ? "Copied" : "Copy highlight text";
+    copyToggle.setAttribute("aria-label", copyToggle.title);
+    copyToggle.setAttribute("aria-live", "polite");
+    row.appendChild(copyToggle);
+
     li.appendChild(row);
 
     if (node.children.length) {
@@ -753,6 +767,66 @@
   }
 
   // --- Interactions --------------------------------------------------------
+
+  function copyHighlightText(id, item, button) {
+    const text = typeof item.text === "string" ? item.text : "";
+
+    const previousTimer = state.copyTimers.get(id);
+    if (previousTimer) {
+      clearTimeout(previousTimer);
+    }
+
+    // Show immediate optimistic feedback; revert if the clipboard write fails.
+    state.copied.add(id);
+    button.textContent = "✓";
+    button.title = "Copied";
+    button.setAttribute("aria-label", button.title);
+
+    const timer = setTimeout(function () {
+      state.copyTimers.delete(id);
+      state.copied.delete(id);
+      const row = state.rowEls.get(id);
+      const currentButton = row && row.querySelector(".spdf-copy-toggle");
+      if (currentButton) {
+        currentButton.textContent = "o";
+        currentButton.title = "Copy highlight text";
+        currentButton.setAttribute("aria-label", currentButton.title);
+      }
+    }, 1800);
+    state.copyTimers.set(id, timer);
+
+    let writePromise;
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        throw new Error("Clipboard API is unavailable in this context.");
+      }
+      writePromise = navigator.clipboard.writeText(text);
+    } catch (error) {
+      handleCopyFailure(id, error);
+      return;
+    }
+
+    Promise.resolve(writePromise).catch(function (error) {
+      handleCopyFailure(id, error);
+    });
+  }
+
+  function handleCopyFailure(id, error) {
+    console.warn("[highlights] clipboard copy failed:", error);
+    const timer = state.copyTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      state.copyTimers.delete(id);
+    }
+    state.copied.delete(id);
+    const row = state.rowEls.get(id);
+    const button = row && row.querySelector(".spdf-copy-toggle");
+    if (button) {
+      button.textContent = "o";
+      button.title = "Copy failed";
+      button.setAttribute("aria-label", button.title);
+    }
+  }
 
   function setLevel(item, level) {
     level = clampLevel(level);
@@ -882,6 +956,14 @@
       return;
     }
     const id = li.dataset.spdfId;
+    const copyToggle = evt.target.closest(".spdf-copy-toggle");
+    if (copyToggle) {
+      const item = state.byId.get(id);
+      if (item) {
+        copyHighlightText(id, item, copyToggle);
+      }
+      return;
+    }
     const expandToggle = evt.target.closest(".spdf-expand-toggle");
     if (expandToggle) {
       const text = li.querySelector(":scope > .spdf-row .spdf-text");
@@ -977,6 +1059,11 @@
     state.pending.clear();
     state.collapsed.clear();
     state.expanded.clear();
+    state.copied.clear();
+    state.copyTimers.forEach(function (timer) {
+      clearTimeout(timer);
+    });
+    state.copyTimers.clear();
     state.textCache.clear();
     state.activeId = null;
     hookStorage(pdfDoc.annotationStorage);

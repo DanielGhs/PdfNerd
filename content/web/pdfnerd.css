@@ -565,3 +565,32 @@ body.spdf-hover-mark .textLayer {
   outline-offset: -2px;
   opacity: 1;
 }
+
+/* --- Copy highlight text ------------------------------------------------- */
+.spdf-copy-toggle {
+  flex: 0 0 auto;
+  min-width: 20px;
+  margin-inline-start: 2px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.2;
+  opacity: 0.45;
+  cursor: pointer;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.spdf-copy-toggle:hover {
+  opacity: 0.9;
+  background: var(--button-hover-color, rgba(0, 0, 0, 0.12));
+}
+
+.spdf-copy-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring-color, #0060df);
+  outline-offset: -2px;
+  opacity: 1;
+}
