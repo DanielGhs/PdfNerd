@@ -237,19 +237,42 @@
     // Remove unnecessary spaces before punctuation.
     str = str.replace(/\s+([,;:.!?])/g, "$1");
 
-    // 3. Remove repeated word sequences (phrases)
+    // 3. Remove repeated word sequences (phrases), ignoring punctuation
+    // at token boundaries while preserving the second copy's formatting.
+    function comparisonToken(token) {
+      return token.replace(/^[^\\p{L}\\p{N}_]+|[^\\p{L}\\p{N}_]+$/gu, "");
+    }
+
     let words = str.split(" ");
     let i = 0;
     while (i < words.length) {
       let matched = false;
 
-      // Look ahead up to 15 words to find a duplicated phrase
+      // Look ahead up to 15 words to find a duplicated phrase.
       for (let len = 15; len >= 1; len--) {
         if (i + 2 * len <= words.length) {
-          let part1 = words.slice(i, i + len).join(" ");
-          let part2 = words.slice(i + len, i + 2 * len).join(" ");
-          if (part1 === part2 && part1.trim().length > 0) {
-            // Found a duplicate sequence, remove the second one
+          let samePhrase = true;
+          let hasWord = false;
+
+          for (let offset = 0; offset < len; offset++) {
+            const first = comparisonToken(words[i + offset]);
+            const second = comparisonToken(words[i + len + offset]);
+
+            if (first !== second) {
+              samePhrase = false;
+              break;
+            }
+            if (first.length > 0) {
+              hasWord = true;
+            }
+          }
+
+          if (samePhrase && hasWord) {
+            // Keep the second copy's punctuation: punctuation on the first
+            // copy can be an overlap boundary rather than sentence punctuation.
+            for (let offset = 0; offset < len; offset++) {
+              words[i + offset] = words[i + len + offset];
+            }
             words.splice(i + len, len);
             matched = true;
             break;
