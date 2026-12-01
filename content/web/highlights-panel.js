@@ -222,6 +222,39 @@
   // Approximate the highlighted text: for every quad (one text line) take the
   // text items whose vertical middle lies inside it, then cut each item to the
   // horizontally covered fraction of its characters.
+  function deduplicateText(str) {
+    if (!str) return "";
+
+    // 1. Normalize whitespace
+    str = str.replace(/\s+/g, " ").trim();
+
+    // 2. Remove duplicate punctuation (e.g. "; ;" -> ";")
+    str = str.replace(/([^\w\s])\s+\1/g, "$1");
+
+    // 3. Remove repeated word sequences (phrases)
+    let words = str.split(" ");
+    let i = 0;
+    while (i < words.length) {
+      let matched = false;
+
+      // Look ahead up to 15 words to find a duplicated phrase
+      for (let len = 15; len >= 1; len--) {
+        if (i + 2 * len <= words.length) {
+          let part1 = words.slice(i, i + len).join(" ");
+          let part2 = words.slice(i + len, i + 2 * len).join(" ");
+          if (part1 === part2 && part1.trim().length > 0) {
+            // Found a duplicate sequence, remove the second one
+            words.splice(i + len, len);
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (!matched) i++;
+    }
+    return words.join(" ");
+  }
+
   function extractText(textItems, quads) {
     const lines = [];
     quadBoxes(quads, null).forEach(function (box) {
@@ -263,9 +296,8 @@
           .join("")
       );
     });
-    const extracted = lines.join(" ").replace(/\s+/g, " ").trim();
-    // Collapse consecutive repeated words introduced by overlapping text fragments.
-    return extracted.replace(/\b(\w+)(?:\s+\1\b)+/gi, "$1");
+    let rawText = lines.join(" ").replace(/\s+/g, " ").trim();
+    return deduplicateText(rawText);
   }
 
   function cssColor(c) {
