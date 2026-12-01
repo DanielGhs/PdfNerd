@@ -1191,10 +1191,15 @@
     if (!els.list) {
       return;
     }
-    els.list.querySelectorAll(".spdf-drag-over-top, .spdf-drag-over-bottom")
-      .forEach(function (li) {
-        li.classList.remove("spdf-drag-over-top", "spdf-drag-over-bottom");
-      });
+    els.list.querySelectorAll(
+      ".spdf-drag-over-top, .spdf-drag-over-bottom, .spdf-drag-into"
+    ).forEach(function (li) {
+      li.classList.remove(
+        "spdf-drag-over-top",
+        "spdf-drag-over-bottom",
+        "spdf-drag-into"
+      );
+    });
     state.dropTargetId = null;
     state.dropPosition = null;
   }
@@ -1241,6 +1246,50 @@
     }
   }
 
+  // A dragged item may be placed beside another item of the same level,
+  // or inside an item exactly one level above it. This supports moving L2
+  // between L1 sections, L3 between L2 sections, and L4 between L3 sections
+  // without changing the dragged item's own level.
+  function getDropMode(sourceLi, targetLi) {
+    if (
+      !sourceLi ||
+      !targetLi ||
+      sourceLi === targetLi ||
+      sourceLi.contains(targetLi)
+    ) {
+      return null;
+    }
+
+    const sourceItem = state.byId.get(sourceLi.dataset.spdfId);
+    const targetItem = state.byId.get(targetLi.dataset.spdfId);
+    if (!sourceItem || !targetItem) {
+      return null;
+    }
+
+    if (targetItem.level === sourceItem.level) {
+      return "sibling";
+    }
+    if (targetItem.level === sourceItem.level - 1) {
+      return "child";
+    }
+    return null;
+  }
+
+  // Given a flat preorder and a node's level, return the index immediately
+  // after its complete subtree. This is evaluated after removing the dragged
+  // subtree, so moving an item out of its current parent remains safe.
+  function subtreeEndIndex(ids, startIndex, rootLevel) {
+    let index = startIndex + 1;
+    while (index < ids.length) {
+      const item = state.byId.get(ids[index]);
+      if (!item || item.level <= rootLevel) {
+        break;
+      }
+      index++;
+    }
+    return index;
+  }
+
   function onListDragOver(evt) {
     if (!state.draggedId) {
       return;
@@ -1250,29 +1299,32 @@
       ? evt.target.closest(".spdf-hl")
       : null;
     const sourceLi = state.rowEls.get(state.draggedId);
+    const mode = getDropMode(sourceLi, targetLi);
 
-    // Restrict reordering to siblings. Moving an item to a different parent
-    // would change its semantic Level 1-4 hierarchy.
-    if (
-      !sourceLi ||
-      !targetLi ||
-      targetLi === sourceLi ||
-      sourceLi.parentElement !== targetLi.parentElement
-    ) {
+    if (!mode) {
       clearDropIndicators();
       return;
     }
 
     evt.preventDefault();
-    const rect = targetLi.getBoundingClientRect();
-    const position = evt.clientY < rect.top + rect.height / 2 ? "top" : "bottom";
     clearDropIndicators();
-    targetLi.classList.add(
-      position === "top" ? "spdf-drag-over-top" : "spdf-drag-over-bottom"
-    );
-    state.dropTargetId = targetLi.dataset.spdfId;
-    state.dropPosition = position;
 
+    if (mode === "child") {
+      // Dropping onto the immediately-higher level makes it the new parent.
+      targetLi.classList.add("spdf-drag-into");
+      state.dropPosition = "into";
+    } else {
+      const rect = targetLi.getBoundingClientRect();
+      const position = evt.clientY < rect.top + rect.height / 2
+        ? "top"
+        : "bottom";
+      targetLi.classList.add(
+        position === "top" ? "spdf-drag-over-top" : "spdf-drag-over-bottom"
+      );
+      state.dropPosition = position;
+    }
+
+    state.dropTargetId = targetLi.dataset.spdfId;
     if (evt.dataTransfer) {
       evt.dataTransfer.dropEffect = "move";
     }
@@ -1287,13 +1339,9 @@
       ? evt.target.closest(".spdf-hl")
       : null;
     const sourceLi = state.rowEls.get(state.draggedId);
+    const mode = getDropMode(sourceLi, targetLi);
 
-    if (
-      !sourceLi ||
-      !targetLi ||
-      targetLi === sourceLi ||
-      sourceLi.parentElement !== targetLi.parentElement
-    ) {
+    if (!mode) {
       clearDragState();
       return;
     }
@@ -1301,26 +1349,46 @@
     evt.preventDefault();
 
     const movingIds = getSubtreeIds(sourceLi);
-    const targetIds = getSubtreeIds(targetLi);
     const movingSet = new Set(movingIds);
     const currentOrder = flattenRenderedIds(els.list);
     const remaining = currentOrder.filter(function (id) {
       return !movingSet.has(id);
     });
 
-    const rect = targetLi.getBoundingClientRect();
-    const dropBefore = evt.clientY < rect.top + rect.height / 2;
-    const boundaryId = dropBefore
-      ? targetLi.dataset.spdfId
-      : targetIds[targetIds.length - 1];
-    const boundaryIndex = remaining.indexOf(boundaryId);
+    const targetId = targetLi.dataset.spdfId;
+    const targetItem = state.byId.get(targetId);
+    const targetIndex = remaining.indexOf(targetId);
 
-    if (boundaryIndex < 0 || !movingIds.length) {
+    if (
+      !movingIds.length ||
+      !targetItem ||
+      targetIndex < 0
+    ) {
       clearDragState();
       return;
     }
 
-    const insertionIndex = dropBefore ? boundaryIndex : boundaryIndex + 1;
+    let insertionIndex;
+    if (mode === "child") {
+      // Append as the final direct child of the destination parent.
+      insertionIndex = subtreeEndIndex(
+        remaining,
+        targetIndex,
+        targetItem.level
+      );
+    } else if (evt.clientY < targetLi.getBoundingClientRect().top +
+                            targetLi.getBoundingClientRect().height / 2) {
+      // Insert before the target and all of its descendants.
+      insertionIndex = targetIndex;
+    } else {
+      // Insert after the target's entire subtree, not between parent/children.
+      insertionIndex = subtreeEndIndex(
+        remaining,
+        targetIndex,
+        targetItem.level
+      );
+    }
+
     const nextOrder = remaining.slice();
     nextOrder.splice.apply(nextOrder, [insertionIndex, 0].concat(movingIds));
 
@@ -1330,8 +1398,10 @@
       });
 
     if (!unchanged) {
-      // Store a complete preorder. A parent's descendants travel with it as
-      // one contiguous block, so buildTree() reconstructs the same hierarchy.
+      // The complete subtree remains a contiguous preorder block. Inserting
+      // it beside a same-level node changes its parent to that node's parent;
+      // inserting it on the immediately-higher node appends it as that node's
+      // final child. buildTree() therefore reconstructs the intended hierarchy.
       state.customOrder = nextOrder;
       saveCustomOrder();
     }
