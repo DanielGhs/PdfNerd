@@ -744,17 +744,16 @@
     });
 
     const ordered = [];
-    const retainedIds = [];
     const seen = new Set();
 
-    // Existing IDs follow the user's saved preorder. Stale IDs (deleted
-    // highlights) are discarded, while genuinely new items retain their
-    // automatic multi-column order at the end.
+    // Existing IDs follow the user's saved preorder. Keep IDs that are not
+    // currently present: loadFileHighlights() discovers annotations page by
+    // page, so a temporarily absent ID may belong to a page not loaded yet.
+    // Genuinely new items retain their automatic multi-column order at the end.
     state.customOrder.forEach(function (id) {
       const item = byId.get(id);
       if (item && !seen.has(id)) {
         ordered.push(item);
-        retainedIds.push(id);
         seen.add(id);
       }
     });
@@ -764,7 +763,6 @@
       }
     });
 
-    state.customOrder = retainedIds;
     return ordered;
   }
 
