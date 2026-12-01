@@ -45,6 +45,7 @@ See https://github.com/adobe-type-tools/cmap-resources
     <script src="recent-files.js"></script>
     <script src="markup-editor.js"></script>
     <script src="palette-editor.js"></script>
+    <script src="highlights-panel.js"></script>
   </head>
 
   <body tabindex="0">
@@ -353,6 +354,19 @@ See https://github.com/adobe-type-tools/cmap-resources
                 </span>
               </div>
               <div id="toolbarViewerRight" class="toolbarHorizontalGroup">
+                <button
+                  id="spdfHighlightsToggle"
+                  class="toolbarButton"
+                  type="button"
+                  tabindex="0"
+                  title="Highlights panel"
+                  aria-label="Highlights panel"
+                  aria-expanded="false"
+                  aria-controls="spdfHighlightsPanel"
+                >
+                  <span>Highlights panel</span>
+                </button>
+                <div class="verticalToolbarSeparator"></div>
                 <div id="editorModeButtons" class="toolbarHorizontalGroup">
                   <div id="signatureProperties" class="toolbarButtonWithContainer" hidden="true">
                     <button
@@ -806,6 +820,21 @@ See https://github.com/adobe-type-tools/cmap-resources
         <div id="viewerContainer" tabindex="0">
           <div id="viewer" class="pdfViewer"></div>
         </div>
+
+        <aside id="spdfHighlightsPanel" class="spdf-panel" aria-label="Highlights">
+          <div class="spdf-panel-header">
+            <span class="spdf-panel-title">Highlights</span>
+            <span id="spdfHighlightsCount" class="spdf-panel-count"></span>
+            <span class="spdf-panel-spacer"></span>
+            <button id="spdfHighlightsCollapseAll" class="spdf-panel-btn" type="button" title="Collapse all" aria-label="Collapse all">&#8722;</button>
+            <button id="spdfHighlightsExpandAll" class="spdf-panel-btn" type="button" title="Expand all" aria-label="Expand all">+</button>
+            <button id="spdfHighlightsClose" class="spdf-panel-btn" type="button" title="Close panel" aria-label="Close panel">&#215;</button>
+          </div>
+          <div id="spdfHighlightsListWrap" class="spdf-panel-body">
+            <p id="spdfHighlightsEmpty" class="spdf-panel-empty">No highlights in this document yet.</p>
+            <ul id="spdfHighlightsList" class="spdf-tree" role="tree"></ul>
+          </div>
+        </aside>
       </div>
       <!-- mainContainer -->
 

@@ -1,0 +1,1056 @@
+/*
+ * Highlights panel for pdfNerd.
+ *
+ * A toggleable right-hand sidebar that lists every text highlight in the PDF as
+ * a hierarchical, foldable outline:
+ *
+ *   Level 1  - bold, no indent, folder-like (collapses the Level 2-4 items that
+ *              follow it, up to the next Level 1)
+ *   Level 2-4 - indented one step per level
+ *
+ * How the level is stored
+ * -----------------------
+ * The level lives in the PDF annotation /Subj ("Subject") entry as "Level N".
+ * A highlight without a (valid) subject is Level 1.
+ *
+ * pdf.js neither exposes nor writes /Subj for highlights, so this feature needs
+ * the two tiny patches in content/build/pdf.worker.mjs (marked "pdfNerd"):
+ *   1. HighlightAnnotation constructor: data.subject = decoded /Subj
+ *   2. HighlightAnnotation.createNewDict: writes /Subj when the serialized
+ *      annotation carries a `subject` field.
+ *
+ * How the level is saved
+ * ----------------------
+ * Level changes are held in `state.pending` (annotation id / editor id ->
+ * level). They are injected only while a save is running:
+ *   - highlights created in this session are pdf.js editors; we wrap each
+ *     editor's serialize() so the serialized object carries `subject`;
+ *   - highlights already in the file get a short-lived id-carrier in
+ *     annotationStorage (the same mechanism markup-editor.js uses): pdf.js
+ *     then rewrites the ORIGINAL annotation object in place, preserving its
+ *     /T, /Contents, /C, /AP, ... and only changing /Subj and /M.
+ * The carriers are removed again right after saveDocument() so they never reach
+ * render or print paths. A level change then triggers pdfNerd's own
+ * PDFViewerApplication.save() (what Ctrl+S runs, see inplace-save.js).
+ *
+ * Everything is additive and defensive: if the panel markup is missing the
+ * script logs a warning and does nothing.
+ */
+(function () {
+  "use strict";
+
+  // --- Configuration -------------------------------------------------------
+
+  const MIN_LEVEL = 1;
+  const MAX_LEVEL = 4;
+  const SUBJECT_PREFIX = "Level ";
+  // Highest level that gets a fold arrow. 1 = only Level 1 folds (the spec).
+  // Raise it (e.g. 3) to make deeper levels foldable as well.
+  const FOLDABLE_MAX_LEVEL = 1;
+  // Save through pdfNerd's in-place save as soon as a level is changed.
+  const AUTO_SAVE_ON_LEVEL_CHANGE = true;
+  const SAVE_DEBOUNCE_MS = 350;
+  const RENDER_DEBOUNCE_MS = 60;
+  const MAX_LABEL_CHARS = 160;
+  const FLASH_PAGE_WAIT_MS = 1200;
+  const SCROLL_CONTEXT_PT = 80; // PDF units of context shown above the target.
+  const OPEN_PREF_KEY = "spdfHighlightsPanelOpen";
+
+  const LEVEL_RE = new RegExp(
+    "^\\s*level\\s*([" + MIN_LEVEL + "-" + MAX_LEVEL + "])\\s*$",
+    "i"
+  );
+
+  // pdf.js AnnotationType.HIGHLIGHT (parsed annotations, not the editor enum).
+  const ANNOT_TYPE_HIGHLIGHT = 9;
+  // RenderingStates.FINISHED in pdf.js.
+  const RENDER_FINISHED = 3;
+  // Keys starting with this are serialized by pdf.js as editor entries. The
+  // suffix keeps ours apart from markup-editor.js ("..._spdf_") and pdf.js.
+  const CARRIER_PREFIX = "pdfjs_internal_editor_spdf_lvl_";
+
+  // --- State ---------------------------------------------------------------
+
+  const state = {
+    app: null,
+    pdfDoc: null,
+    loadToken: 0,
+    // annotation id -> item, for highlights already in the file.
+    fileItems: new Map(),
+    // storage key -> item, for highlights created in this session.
+    editorItems: new Map(),
+    // storage key -> live pdf.js HighlightEditor instance.
+    editors: new Map(),
+    // annotation id | editor key -> level changed in this session.
+    pending: new Map(),
+    collapsed: new Set(),
+    textCache: new Map(), // pageIndex -> Promise<text items>
+    byId: new Map(), // id -> item (current render)
+    rowEls: new Map(), // id -> <li> (current render)
+    foldableIds: [],
+    activeId: null,
+    renderTimer: null,
+    saveTimer: null,
+    saving: false,
+    saveAgain: false,
+  };
+
+  const els = {};
+  let initialized = false;
+
+  // --- Pure helpers (also exported for tests) ------------------------------
+
+  function clampLevel(n) {
+    n = Math.round(Number(n));
+    if (!Number.isFinite(n)) {
+      return MIN_LEVEL;
+    }
+    return Math.min(MAX_LEVEL, Math.max(MIN_LEVEL, n));
+  }
+
+  // "Level 3" -> 3. Anything else (missing, empty, free text) -> Level 1.
+  function parseLevel(subject) {
+    if (typeof subject !== "string") {
+      return MIN_LEVEL;
+    }
+    // Only "Level 1".."Level 4" count; anything else (e.g. "Level 9") is not
+    // one of ours and falls back to Level 1.
+    const m = LEVEL_RE.exec(subject);
+    return m ? +m[1] : MIN_LEVEL;
+  }
+
+  function formatSubject(level) {
+    return SUBJECT_PREFIX + clampLevel(level);
+  }
+
+  // Top-left-most corner of the highlight, in PDF user space (y grows upward).
+  function geometryOf(quads, rect) {
+    let left = Infinity;
+    let top = -Infinity;
+    if (quads && quads.length >= 8) {
+      for (let i = 0; i + 1 < quads.length; i += 2) {
+        left = Math.min(left, quads[i]);
+        top = Math.max(top, quads[i + 1]);
+      }
+    } else if (rect) {
+      left = rect[0];
+      top = rect[3];
+    }
+    return { left: left, top: top };
+  }
+
+  function sortItemsMultiColumn(items) {
+    const pages = new Map();
+    items.forEach(item => {
+      if (!pages.has(item.pageIndex)) pages.set(item.pageIndex, []);
+      pages.get(item.pageIndex).push(item);
+    });
+
+    const sorted = [];
+
+    pages.forEach((pageItems) => {
+      if (pageItems.length === 0) return;
+
+      let minX = Infinity, maxX = -Infinity;
+      pageItems.forEach(item => {
+        minX = Math.min(minX, item.left);
+        maxX = Math.max(maxX, item.left + (item.rect ? item.rect[2] - item.rect[0] : 0));
+      });
+      const pageWidth = maxX - minX;
+      const columnThreshold = minX + (pageWidth * 0.45);
+
+      pageItems.forEach(item => {
+        item._col = item.left > columnThreshold ? 1 : 0;
+      });
+
+      pageItems.sort((a, b) => {
+        if (a._col !== b._col) return a._col - b._col;
+        const la = Math.round(a.top / 5);
+        const lb = Math.round(b.top / 5);
+        if (la !== lb) return lb - la;
+        return a.left - b.left;
+      });
+
+      pageItems.forEach(item => delete item._col);
+      sorted.push(...pageItems);
+    });
+
+    return sorted;
+  }
+
+  // Flat, sorted items -> nested tree. A node's children are the items after
+  // it with a strictly higher level number, up to the next item whose level is
+  // <= its own. So Level 1 owns every Level 2-4 item up to the next Level 1.
+  // An L1 followed directly by an L3 nests the L3 under the L1 (no phantom L2).
+  function buildTree(sortedItems) {
+    const root = { level: 0, item: null, children: [] };
+    const stack = [root];
+    sortedItems.forEach(function (item) {
+      while (stack[stack.length - 1].level >= item.level) {
+        stack.pop();
+      }
+      const node = { level: item.level, item: item, children: [] };
+      stack[stack.length - 1].children.push(node);
+      stack.push(node);
+    });
+    return root.children;
+  }
+
+  // One axis-aligned box per quad (8 numbers each), or the rect as fallback.
+  function quadBoxes(quads, rect) {
+    const boxes = [];
+    if (quads && quads.length >= 8) {
+      for (let q = 0; q + 7 < quads.length; q += 8) {
+        const xs = [quads[q], quads[q + 2], quads[q + 4], quads[q + 6]];
+        const ys = [quads[q + 1], quads[q + 3], quads[q + 5], quads[q + 7]];
+        boxes.push([
+          Math.min.apply(null, xs),
+          Math.min.apply(null, ys),
+          Math.max.apply(null, xs),
+          Math.max.apply(null, ys),
+        ]);
+      }
+    } else if (rect) {
+      boxes.push([rect[0], rect[1], rect[2], rect[3]]);
+    }
+    return boxes;
+  }
+
+  // Approximate the highlighted text: for every quad (one text line) take the
+  // text items whose vertical middle lies inside it, then cut each item to the
+  // horizontally covered fraction of its characters.
+  function extractText(textItems, quads) {
+    const lines = [];
+    quadBoxes(quads, null).forEach(function (box) {
+      const x0 = box[0];
+      const y0 = box[1];
+      const x1 = box[2];
+      const y1 = box[3];
+      const parts = [];
+      textItems.forEach(function (it) {
+        const t = it.transform;
+        const w = it.width;
+        if (!t || !w || !it.str) {
+          return;
+        }
+        const h = it.height || Math.abs(t[3]) || 0;
+        const midY = t[5] + h * 0.35; // text sits on the baseline.
+        if (midY < y0 - 1 || midY > y1 + 1) {
+          return;
+        }
+        const ix0 = t[4];
+        const ox0 = Math.max(ix0, x0);
+        const ox1 = Math.min(ix0 + w, x1);
+        if (ox1 - ox0 <= 0.5) {
+          return;
+        }
+        const len = it.str.length;
+        const s = Math.round(((ox0 - ix0) / w) * len);
+        const e = Math.round(((ox1 - ix0) / w) * len);
+        parts.push({ x: ix0, s: it.str.slice(s, e) });
+      });
+      parts.sort(function (a, b) {
+        return a.x - b.x;
+      });
+      lines.push(
+        parts
+          .map(function (p) {
+            return p.s;
+          })
+          .join("")
+      );
+    });
+    return lines.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function cssColor(c) {
+    if (typeof c === "string") {
+      return c;
+    }
+    if (c && c.length >= 3) {
+      return "rgb(" + c[0] + "," + c[1] + "," + c[2] + ")";
+    }
+    return "#ffd400";
+  }
+
+  function shorten(s) {
+    return s.length > MAX_LABEL_CHARS
+      ? s.slice(0, MAX_LABEL_CHARS - 1).trimEnd() + "\u2026"
+      : s;
+  }
+
+  // --- pdf.js integration: page text, editors, storage ---------------------
+
+  function getPageTextItems(pageIndex) {
+    let p = state.textCache.get(pageIndex);
+    if (!p) {
+      const pdfDoc = state.pdfDoc;
+      p = pdfDoc
+        .getPage(pageIndex + 1)
+        .then(function (page) {
+          return page.getTextContent();
+        })
+        .then(function (tc) {
+          return tc.items.filter(function (i) {
+            return typeof i.str === "string" && i.str;
+          });
+        });
+      state.textCache.set(pageIndex, p);
+    }
+    return p;
+  }
+
+  function fillText(item) {
+    getPageTextItems(item.pageIndex).then(
+      function (textItems) {
+        item.text = extractText(textItems, item.quads);
+        scheduleRender();
+      },
+      function () {
+        /* leave the placeholder label */
+      }
+    );
+  }
+
+  function isHighlightEditor(v) {
+    return !!(
+      v &&
+      typeof v === "object" &&
+      typeof v.serialize === "function" &&
+      v.constructor &&
+      v.constructor._type === "highlight"
+    );
+  }
+
+  // Make a live editor's serialization carry its Subject. Existing-file
+  // editors serialize to null until something changed; for those the save
+  // wrapper below adds an id-carrier instead.
+  function patchEditor(editor) {
+    if (editor.__spdfLevelPatched) {
+      return;
+    }
+    editor.__spdfLevelPatched = true;
+    const original = editor.serialize;
+    editor.serialize = function () {
+      const out = original.apply(this, arguments);
+      if (out && !out.deleted && out.quadPoints) {
+        const level = state.pending.get(this.annotationElementId || this.id);
+        if (level) {
+          out.subject = formatSubject(level);
+        }
+      }
+      return out;
+    };
+  }
+
+  function hookStorage(store) {
+    if (!store || store.__spdfLevelHooked) {
+      return;
+    }
+    store.__spdfLevelHooked = true;
+    const setValue = store.setValue.bind(store);
+    const remove = store.remove.bind(store);
+    store.setValue = function (key, value) {
+      const r = setValue(key, value);
+      if (isHighlightEditor(value)) {
+        state.editors.set(key, value);
+        patchEditor(value);
+        scheduleRender();
+      }
+      return r;
+    };
+    store.remove = function (key) {
+      const r = remove(key);
+      if (state.editors.delete(key)) {
+        scheduleRender();
+      }
+      return r;
+    };
+  }
+
+  function editorForAnnotation(id) {
+    let found = null;
+    state.editors.forEach(function (e) {
+      if (e.annotationElementId === id) {
+        found = e;
+      }
+    });
+    return found;
+  }
+
+  function deletedExistingIds() {
+    const ids = new Set();
+    state.editors.forEach(function (e) {
+      if (e.annotationElementId && e.deleted) {
+        ids.add(e.annotationElementId);
+      }
+    });
+    return ids;
+  }
+
+  // While saveDocument() runs, give every level-changed highlight that is
+  // already in the file an id-carrier so pdf.js rewrites it with /Subj.
+  function wrapSaveDocument(pdfDoc) {
+    if (pdfDoc.__spdfLevelSaveWrapped) {
+      return;
+    }
+    pdfDoc.__spdfLevelSaveWrapped = true;
+    const original = pdfDoc.saveDocument.bind(pdfDoc);
+    pdfDoc.saveDocument = async function () {
+      const store = pdfDoc.annotationStorage;
+      const added = [];
+      try {
+        state.pending.forEach(function (level, id) {
+          const item = state.fileItems.get(id);
+          if (!item) {
+            return; // session-created highlight: serialize() patch handles it
+          }
+          const editor = editorForAnnotation(id);
+          if (editor) {
+            let willSerialize = false;
+            try {
+              willSerialize = editor.serialize(false) !== null;
+            } catch (e) {
+              /* treat as not serializing */
+            }
+            if (willSerialize) {
+              return; // changed/deleted editor entry already covers this id
+            }
+          }
+          const key = CARRIER_PREFIX + id;
+          store.setValue(key, {
+            annotationType: 9, // AnnotationEditorType.HIGHLIGHT
+            pageIndex: item.pageIndex,
+            id: id,
+            deleted: false,
+            popupRef: null,
+            rect: item.rect.slice(),
+            quadPoints: item.quads.slice(),
+            subject: formatSubject(level),
+          });
+          added.push(key);
+        });
+        return await original();
+      } finally {
+        added.forEach(function (key) {
+          try {
+            store.remove(key);
+          } catch (e) {
+            /* best effort */
+          }
+        });
+      }
+    };
+  }
+
+  // --- Collecting highlights -----------------------------------------------
+
+  async function loadFileHighlights(pdfDoc) {
+    const token = ++state.loadToken;
+    for (let n = 1; n <= pdfDoc.numPages; n++) {
+      if (state.pdfDoc !== pdfDoc || token !== state.loadToken) {
+        return;
+      }
+      try {
+        const page = await pdfDoc.getPage(n);
+        const annots = await page.getAnnotations();
+        let added = false;
+        annots.forEach(function (a) {
+          if (
+            a.annotationType !== ANNOT_TYPE_HIGHLIGHT ||
+            !a.id ||
+            !a.quadPoints ||
+            a.quadPoints.length < 8
+          ) {
+            return;
+          }
+          const quads = Array.from(a.quadPoints);
+          const rect = a.rect ? Array.from(a.rect) : null;
+          const g = geometryOf(quads, rect);
+          const item = {
+            id: a.id,
+            source: "file",
+            pageIndex: n - 1,
+            quads: quads,
+            rect: rect || [g.left, g.top, g.left, g.top],
+            left: g.left,
+            top: g.top,
+            color: a.color,
+            level: parseLevel(a.subject),
+            text: "",
+          };
+          // A level changed in this session wins over the file's value (the
+          // document object still holds the pre-save bytes).
+          if (state.pending.has(item.id)) {
+            item.level = state.pending.get(item.id);
+          }
+          state.fileItems.set(item.id, item);
+          fillText(item);
+          added = true;
+        });
+        if (added) {
+          scheduleRender();
+        }
+      } catch (e) {
+        /* skip an unreadable page */
+      }
+    }
+    scheduleRender();
+  }
+
+  function itemFromEditor(key, editor) {
+    let s = null;
+    try {
+      s = editor.serialize(false);
+    } catch (e) {
+      return null;
+    }
+    // Free-hand highlights have no quad points and no /Subj support: skip.
+    if (!s || s.deleted || !s.quadPoints || s.quadPoints.length < 8) {
+      return null;
+    }
+    const quads = Array.from(s.quadPoints);
+    const rect = s.rect ? Array.from(s.rect) : null;
+    const g = geometryOf(quads, rect);
+    return {
+      id: key,
+      source: "editor",
+      pageIndex: s.pageIndex,
+      quads: quads,
+      rect: rect || [g.left, g.top, g.left, g.top],
+      left: g.left,
+      top: g.top,
+      color: editor.color || s.color,
+      level: state.pending.get(key) || MIN_LEVEL,
+      text: "",
+    };
+  }
+
+  function syncEditors() {
+    const seen = new Set();
+    state.editors.forEach(function (editor, key) {
+      if (editor.annotationElementId) {
+        return; // a file highlight: listed via fileItems
+      }
+      let empty = false;
+      try {
+        empty = typeof editor.isEmpty === "function" && editor.isEmpty();
+      } catch (e) {
+        empty = true;
+      }
+      if (editor.deleted || empty) {
+        return;
+      }
+      if (!state.editorItems.has(key)) {
+        const item = itemFromEditor(key, editor);
+        if (!item) {
+          return;
+        }
+        state.editorItems.set(key, item);
+        fillText(item);
+      }
+      seen.add(key);
+    });
+    Array.from(state.editorItems.keys()).forEach(function (key) {
+      if (!seen.has(key)) {
+        state.editorItems.delete(key);
+      }
+    });
+  }
+
+  function collectItems() {
+    syncEditors();
+    const deleted = deletedExistingIds();
+    const items = [];
+    state.fileItems.forEach(function (item) {
+      if (!deleted.has(item.id)) {
+        // Keep the swatch in sync if the colour was changed through pdf.js.
+        const e = editorForAnnotation(item.id);
+        if (e && typeof e.color === "string") {
+          item.color = e.color;
+        }
+        items.push(item);
+      }
+    });
+    state.editorItems.forEach(function (item) {
+      items.push(item);
+    });
+    return sortItemsMultiColumn(items);
+  }
+
+  // --- Rendering -----------------------------------------------------------
+
+  function scheduleRender() {
+    if (state.renderTimer) {
+      return;
+    }
+    state.renderTimer = setTimeout(function () {
+      state.renderTimer = null;
+      render();
+    }, RENDER_DEBOUNCE_MS);
+  }
+
+  function label(item) {
+    return item.text
+      ? shorten(item.text)
+      : "(highlight on page " + (item.pageIndex + 1) + ")";
+  }
+
+  function renderNode(node) {
+    const item = node.item;
+    const li = document.createElement("li");
+    li.className = "spdf-hl spdf-l" + item.level;
+    li.setAttribute("role", "treeitem");
+    li.setAttribute("aria-level", String(item.level));
+    li.dataset.spdfId = item.id;
+    state.rowEls.set(item.id, li);
+
+    const foldable = item.level <= FOLDABLE_MAX_LEVEL && node.children.length > 0;
+    const collapsed = foldable && state.collapsed.has(item.id);
+    if (foldable) {
+      state.foldableIds.push(item.id);
+      li.classList.add("spdf-foldable");
+      li.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    }
+    if (collapsed) {
+      li.classList.add("spdf-collapsed");
+    }
+    if (state.activeId === item.id) {
+      li.classList.add("spdf-active");
+    }
+
+    const row = document.createElement("div");
+    row.className = "spdf-row";
+
+    if (foldable) {
+      const fold = document.createElement("button");
+      fold.type = "button";
+      fold.className = "spdf-fold";
+      fold.title = collapsed ? "Expand" : "Collapse";
+      fold.setAttribute("aria-label", fold.title);
+      row.appendChild(fold);
+    } else {
+      const spacer = document.createElement("span");
+      spacer.className = "spdf-fold-spacer";
+      row.appendChild(spacer);
+    }
+
+    const swatch = document.createElement("span");
+    swatch.className = "spdf-swatch";
+    swatch.style.backgroundColor = cssColor(item.color);
+    row.appendChild(swatch);
+
+    const text = document.createElement("button");
+    text.type = "button";
+    text.className = "spdf-text";
+    text.textContent = label(item);
+    text.title =
+      (item.text || label(item)) + "\n(page " + (item.pageIndex + 1) + ")";
+    row.appendChild(text);
+
+    const page = document.createElement("span");
+    page.className = "spdf-page";
+    page.textContent = "p." + (item.pageIndex + 1);
+    row.appendChild(page);
+
+    const select = document.createElement("select");
+    select.className = "spdf-level";
+    select.title = "Level";
+    select.setAttribute("aria-label", "Level");
+    for (let l = MIN_LEVEL; l <= MAX_LEVEL; l++) {
+      const o = document.createElement("option");
+      o.value = String(l);
+      o.textContent = "L" + l;
+      select.appendChild(o);
+    }
+    select.value = String(item.level);
+    row.appendChild(select);
+
+    li.appendChild(row);
+
+    if (node.children.length) {
+      const ul = document.createElement("ul");
+      ul.className = "spdf-children";
+      ul.setAttribute("role", "group");
+      node.children.forEach(function (child) {
+        ul.appendChild(renderNode(child));
+      });
+      li.appendChild(ul);
+    }
+    return li;
+  }
+
+  function captureFocus() {
+    const a = document.activeElement;
+    if (!a || !els.list || !els.list.contains(a)) {
+      return null;
+    }
+    const li = a.closest(".spdf-hl");
+    if (!li) {
+      return null;
+    }
+    const cls = ["spdf-fold", "spdf-text", "spdf-level"].find(function (c) {
+      return a.classList.contains(c);
+    });
+    return cls ? { id: li.dataset.spdfId, cls: cls } : null;
+  }
+
+  function restoreFocus(info) {
+    if (!info) {
+      return;
+    }
+    const li = state.rowEls.get(info.id);
+    const target = li && li.querySelector(":scope > .spdf-row ." + info.cls);
+    if (target) {
+      target.focus({ preventScroll: true });
+    }
+  }
+
+  function render() {
+    if (!els.list) {
+      return;
+    }
+    const items = collectItems();
+    const tree = buildTree(items);
+
+    const scrollTop = els.listWrap.scrollTop;
+    const focus = captureFocus();
+
+    state.byId = new Map();
+    items.forEach(function (it) {
+      state.byId.set(it.id, it);
+    });
+    state.rowEls = new Map();
+    state.foldableIds = [];
+
+    els.list.textContent = "";
+    const frag = document.createDocumentFragment();
+    tree.forEach(function (node) {
+      frag.appendChild(renderNode(node));
+    });
+    els.list.appendChild(frag);
+
+    els.count.textContent = items.length ? String(items.length) : "";
+    els.empty.hidden = items.length > 0;
+    els.listWrap.scrollTop = scrollTop;
+    restoreFocus(focus);
+  }
+
+  // --- Interactions --------------------------------------------------------
+
+  function setLevel(item, level) {
+    level = clampLevel(level);
+    if (item.level === level) {
+      return;
+    }
+    item.level = level;
+    state.pending.set(item.id, level); // in-memory Subject, applied on save
+    render();
+    requestSave();
+  }
+
+  function requestSave() {
+    if (!AUTO_SAVE_ON_LEVEL_CHANGE) {
+      return;
+    }
+    clearTimeout(state.saveTimer);
+    state.saveTimer = setTimeout(runSave, SAVE_DEBOUNCE_MS);
+  }
+
+  // Calls pdfNerd's patched save (the Ctrl+S path in inplace-save.js). Changes
+  // that arrive mid-save queue exactly one follow-up save.
+  async function runSave() {
+    const app = state.app;
+    if (!app || !app.pdfDocument || typeof app.save !== "function") {
+      return;
+    }
+    if (state.saving) {
+      state.saveAgain = true;
+      return;
+    }
+    state.saving = true;
+    try {
+      await app.save();
+    } catch (e) {
+      console.warn("[highlights] save failed:", e);
+    } finally {
+      state.saving = false;
+      if (state.saveAgain) {
+        state.saveAgain = false;
+        requestSave();
+      }
+    }
+  }
+
+  function whenPageRendered(pageView, pageNumber, cb) {
+    if (pageView.renderingState === RENDER_FINISHED) {
+      cb();
+      return;
+    }
+    const bus = state.app.eventBus;
+    let done = false;
+    let timer = null;
+    const onRendered = function (evt) {
+      if (evt.pageNumber === pageNumber) {
+        finish();
+      }
+    };
+    function finish() {
+      if (done) {
+        return;
+      }
+      done = true;
+      clearTimeout(timer);
+      bus.off("pagerendered", onRendered);
+      cb();
+    }
+    bus.on("pagerendered", onRendered);
+    timer = setTimeout(finish, FLASH_PAGE_WAIT_MS);
+  }
+
+  function flash(item) {
+    const pageView = state.app.pdfViewer.getPageView(item.pageIndex);
+    if (!pageView || !pageView.div) {
+      return;
+    }
+    whenPageRendered(pageView, item.pageIndex + 1, function () {
+      document.querySelectorAll(".spdf-flash").forEach(function (el) {
+        el.remove();
+      });
+      const vp = pageView.viewport;
+      quadBoxes(item.quads, item.rect).forEach(function (b) {
+        const r = vp.convertToViewportRectangle(b);
+        const el = document.createElement("div");
+        el.className = "spdf-flash";
+        el.style.left = Math.min(r[0], r[2]) + "px";
+        el.style.top = Math.min(r[1], r[3]) + "px";
+        el.style.width = Math.abs(r[2] - r[0]) + "px";
+        el.style.height = Math.abs(r[3] - r[1]) + "px";
+        el.addEventListener("animationend", function () {
+          el.remove();
+        });
+        // Safety net when animations are disabled or never fire.
+        setTimeout(function () {
+          el.remove();
+        }, 3000);
+        pageView.div.appendChild(el);
+      });
+    });
+  }
+
+  function goTo(item) {
+    const app = state.app;
+    if (!app || !app.pdfLinkService) {
+      return;
+    }
+    state.activeId = item.id;
+    app.pdfLinkService.goToXY(
+      item.pageIndex + 1,
+      Math.max(0, item.left - 40),
+      item.top + SCROLL_CONTEXT_PT,
+      { allowNegativeOffset: true }
+    );
+    flash(item);
+    els.list.querySelectorAll(".spdf-active").forEach(function (el) {
+      el.classList.remove("spdf-active");
+    });
+    const li = state.rowEls.get(item.id);
+    if (li) {
+      li.classList.add("spdf-active");
+    }
+  }
+
+  function onListClick(evt) {
+    const li = evt.target.closest && evt.target.closest(".spdf-hl");
+    if (!li) {
+      return;
+    }
+    const id = li.dataset.spdfId;
+    if (evt.target.closest(".spdf-fold")) {
+      if (state.collapsed.has(id)) {
+        state.collapsed.delete(id);
+      } else {
+        state.collapsed.add(id);
+      }
+      render();
+      return;
+    }
+    if (evt.target.closest(".spdf-text")) {
+      const item = state.byId.get(id);
+      if (item) {
+        goTo(item);
+      }
+    }
+  }
+
+  function onListChange(evt) {
+    const select = evt.target;
+    if (!select.classList || !select.classList.contains("spdf-level")) {
+      return;
+    }
+    const li = select.closest(".spdf-hl");
+    const item = li && state.byId.get(li.dataset.spdfId);
+    if (item) {
+      setLevel(item, select.value);
+    }
+  }
+
+  // --- Panel open/close ----------------------------------------------------
+
+  function isOpen() {
+    return document
+      .getElementById("outerContainer")
+      .classList.contains("spdfPanelOpen");
+  }
+
+  function setOpen(open) {
+    document
+      .getElementById("outerContainer")
+      .classList.toggle("spdfPanelOpen", !!open);
+    els.toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    try {
+      localStorage.setItem(OPEN_PREF_KEY, open ? "1" : "0");
+    } catch (e) {
+      /* storage unavailable */
+    }
+    if (open) {
+      render();
+    }
+    // The viewer container changed width: let pdf.js re-fit the pages.
+    setTimeout(function () {
+      window.dispatchEvent(new Event("resize"));
+    }, 0);
+  }
+
+  function readOpenPref() {
+    try {
+      return localStorage.getItem(OPEN_PREF_KEY) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // --- Document lifecycle --------------------------------------------------
+
+  function onDocumentLoaded() {
+    const pdfDoc = state.app.pdfDocument;
+    if (!pdfDoc || state.pdfDoc === pdfDoc) {
+      return;
+    }
+    state.pdfDoc = pdfDoc;
+    state.fileItems.clear();
+    state.editorItems.clear();
+    state.editors.clear();
+    state.pending.clear();
+    state.collapsed.clear();
+    state.textCache.clear();
+    state.activeId = null;
+    hookStorage(pdfDoc.annotationStorage);
+    wrapSaveDocument(pdfDoc);
+    loadFileHighlights(pdfDoc);
+    render();
+  }
+
+  function attach(app) {
+    state.app = app;
+    els.panel = document.getElementById("spdfHighlightsPanel");
+    els.toggle = document.getElementById("spdfHighlightsToggle");
+    els.listWrap = document.getElementById("spdfHighlightsListWrap");
+    els.list = document.getElementById("spdfHighlightsList");
+    els.empty = document.getElementById("spdfHighlightsEmpty");
+    els.count = document.getElementById("spdfHighlightsCount");
+    els.close = document.getElementById("spdfHighlightsClose");
+    els.collapseAll = document.getElementById("spdfHighlightsCollapseAll");
+    els.expandAll = document.getElementById("spdfHighlightsExpandAll");
+    if (!els.panel || !els.toggle || !els.list || !els.listWrap) {
+      console.warn("[highlights] panel markup missing from viewer.html");
+      return;
+    }
+
+    els.toggle.addEventListener("click", function () {
+      setOpen(!isOpen());
+    });
+    if (els.close) {
+      els.close.addEventListener("click", function () {
+        setOpen(false);
+        els.toggle.focus();
+      });
+    }
+    if (els.collapseAll) {
+      els.collapseAll.addEventListener("click", function () {
+        state.foldableIds.forEach(function (id) {
+          state.collapsed.add(id);
+        });
+        render();
+      });
+    }
+    if (els.expandAll) {
+      els.expandAll.addEventListener("click", function () {
+        state.collapsed.clear();
+        render();
+      });
+    }
+    els.list.addEventListener("click", onListClick);
+    els.list.addEventListener("change", onListChange);
+
+    const bus = app.eventBus;
+    bus.on("documentloaded", onDocumentLoaded);
+    // A highlight created, deleted or restyled through pdf.js's own editor.
+    ["annotationeditorstateschanged", "annotationeditorlayerrendered"].forEach(
+      function (name) {
+        bus.on(name, scheduleRender);
+      }
+    );
+    if (app.pdfDocument) {
+      onDocumentLoaded();
+    }
+    setOpen(readOpenPref());
+
+    window.spdfHighlightsPanel = {
+      toggle: function () {
+        setOpen(!isOpen());
+      },
+      refresh: render,
+      parseLevel: parseLevel,
+      formatSubject: formatSubject,
+      buildTree: buildTree,
+      sortItemsMultiColumn: sortItemsMultiColumn,
+      extractText: extractText,
+    };
+    console.log("[highlights] panel enabled");
+  }
+
+  // --- Bootstrap (same pattern as markup-editor.js) ------------------------
+
+  function init(app) {
+    if (initialized || !app || !app.eventBus) {
+      return;
+    }
+    initialized = true;
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", function () {
+        attach(app);
+      });
+    } else {
+      attach(app);
+    }
+  }
+
+  (function waitForApp() {
+    const app = window.PDFViewerApplication;
+    if (app && app.initializedPromise) {
+      app.initializedPromise.then(
+        function () {
+          init(app);
+        },
+        function () {
+          init(app);
+        }
+      );
+    }
+    init(app);
+    if (!initialized) {
+      setTimeout(waitForApp, 150);
+    }
+  })();
+})();

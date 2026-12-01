@@ -273,3 +273,259 @@ body.spdf-hover-mark .textLayer {
   font-size: 12px;
   white-space: nowrap;
 }
+
+/* --- Highlights panel (right sidebar) ------------------------------------ *
+ * Markup lives in viewer.html (#spdfHighlightsPanel), behaviour in
+ * highlights-panel.js. No inline styles anywhere: the viewer CSP is
+ * `style-src 'self'`, so everything static is in this stylesheet and the few
+ * dynamic values (swatch colour, flash box) are set through element.style. */
+:root {
+  --spdf-panel-width: min(340px, 90vw);
+  --spdf-indent: 14px;
+}
+
+/* Toolbar toggle icon: outline-style list, indented like the tree. */
+#spdfHighlightsToggle::before {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' d='M2.5 3.5h11M5.5 8h8M8.5 12.5h5'/%3E%3C/svg%3E");
+          mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' d='M2.5 3.5h11M5.5 8h8M8.5 12.5h5'/%3E%3C/svg%3E");
+}
+#spdfHighlightsToggle[aria-expanded="true"] {
+  background-color: var(--button-hover-color, rgba(0, 0, 0, 0.17));
+}
+
+/* Layout: the panel docks to the right edge under the toolbar; the viewer
+ * container gives up that width while it is open (same trick pdf.js uses for
+ * the left views manager). */
+.spdf-panel {
+  display: none;
+  position: absolute;
+  inset-block: var(--toolbar-height, 32px) 0;
+  inset-inline-end: 0;
+  width: var(--spdf-panel-width);
+  z-index: 1;
+  flex-direction: column;
+  box-sizing: border-box;
+  background: var(--toolbar-bg-color, #f9f9fa);
+  color: var(--main-color, #0c0c0d);
+  border-inline-start: 1px solid var(--toolbar-border-color, #b8b8b8);
+  font: message-box;
+  font-size: 13px;
+}
+#outerContainer.spdfPanelOpen .spdf-panel {
+  display: flex;
+}
+#outerContainer.spdfPanelOpen #viewerContainer:not(.pdfPresentationMode) {
+  inset-inline-end: var(--spdf-panel-width);
+}
+@media all and (max-width: 840px) {
+  /* Too narrow to share the row: the panel overlays the page instead. */
+  #outerContainer.spdfPanelOpen #viewerContainer:not(.pdfPresentationMode) {
+    inset-inline-end: 0;
+  }
+  .spdf-panel {
+    z-index: 3;
+  }
+}
+
+.spdf-panel-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--toolbar-border-color, #b8b8b8);
+}
+.spdf-panel-title {
+  font-weight: 600;
+}
+.spdf-panel-count {
+  font-size: 11px;
+  opacity: 0.7;
+}
+.spdf-panel-spacer {
+  flex: 1 1 auto;
+}
+.spdf-panel-btn {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.spdf-panel-btn:hover {
+  background: var(--button-hover-color, rgba(0, 0, 0, 0.12));
+}
+.spdf-panel-btn:focus-visible,
+.spdf-fold:focus-visible,
+.spdf-text:focus-visible,
+.spdf-level:focus-visible {
+  outline: 2px solid var(--focus-ring-color, #0060df);
+  outline-offset: -2px;
+}
+
+.spdf-panel-body {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 4px 0 12px;
+}
+.spdf-panel-empty {
+  margin: 16px 12px;
+  opacity: 0.7;
+}
+.spdf-panel-empty[hidden] {
+  display: none;
+}
+
+/* --- Tree ---------------------------------------------------------------- */
+.spdf-tree,
+.spdf-children {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.spdf-hl.spdf-collapsed > .spdf-children {
+  display: none;
+}
+
+.spdf-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding-block: 1px;
+  padding-inline: 4px 6px;
+}
+.spdf-row:hover {
+  background: var(--button-hover-color, rgba(0, 0, 0, 0.08));
+}
+.spdf-hl.spdf-active > .spdf-row {
+  background: var(--button-hover-color, rgba(0, 0, 0, 0.12));
+  box-shadow: inset 3px 0 0 var(--focus-ring-color, #0060df);
+}
+
+/* Indent by level: L1 flush, L2 one step, L3 two, L4 three. */
+.spdf-l2 > .spdf-row { padding-inline-start: calc(4px + var(--spdf-indent) * 1); }
+.spdf-l3 > .spdf-row { padding-inline-start: calc(4px + var(--spdf-indent) * 2); }
+.spdf-l4 > .spdf-row { padding-inline-start: calc(4px + var(--spdf-indent) * 3); }
+
+/* Level 1 reads as a folder / section header. */
+.spdf-l1 > .spdf-row .spdf-text {
+  font-weight: 700;
+}
+
+/* Fold arrow: a CSS chevron, pointing right when collapsed and down when
+ * expanded (no image dependency, follows the text colour in light/dark). */
+.spdf-fold,
+.spdf-fold-spacer {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+}
+.spdf-fold {
+  position: relative;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.spdf-fold:hover {
+  background: var(--button-hover-color, rgba(0, 0, 0, 0.12));
+}
+.spdf-fold::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translate(-70%, -70%) rotate(45deg); /* expanded: points down */
+  transition: transform 120ms ease;
+}
+.spdf-collapsed > .spdf-row .spdf-fold::before {
+  transform: translate(-90%, -50%) rotate(-45deg); /* collapsed: points right */
+}
+
+.spdf-swatch {
+  flex: 0 0 10px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.3);
+  box-sizing: border-box;
+}
+
+.spdf-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 3px 2px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  /* Up to two lines, then an ellipsis. */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.spdf-page {
+  flex: 0 0 auto;
+  font-size: 11px;
+  opacity: 0.6;
+}
+.spdf-level {
+  flex: 0 0 auto;
+  width: 46px;
+  height: 22px;
+  padding: 0 2px;
+  border: 1px solid var(--toolbar-border-color, #b8b8b8);
+  border-radius: 4px;
+  background: var(--field-bg-color, #fff);
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+}
+
+/* --- Flash: highlights the target on the page after click-to-navigate ---- *
+ * Appended to the page div (position: relative), sized in CSS px from the
+ * page's viewport, removed on animationend. */
+.spdf-flash {
+  position: absolute;
+  z-index: 5;
+  box-sizing: border-box;
+  pointer-events: none;
+  border-radius: 3px;
+  outline: 3px solid #ff6a00;
+  outline-offset: 2px;
+  animation: spdf-flash 1.6s ease-out 1 forwards;
+}
+@keyframes spdf-flash {
+  0%   { opacity: 0;   background: rgba(255, 106, 0, 0);    transform: scale(1.06); }
+  12%  { opacity: 1;   background: rgba(255, 106, 0, 0.38);  transform: scale(1); }
+  32%  { opacity: 0.25; background: rgba(255, 106, 0, 0.08); }
+  52%  { opacity: 1;   background: rgba(255, 106, 0, 0.38); }
+  100% { opacity: 0;   background: rgba(255, 106, 0, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spdf-flash {
+    animation: spdf-flash-fade 2s linear 1 forwards;
+  }
+  @keyframes spdf-flash-fade {
+    0%, 60% { opacity: 1; background: rgba(255, 106, 0, 0.3); }
+    100%    { opacity: 0; }
+  }
+}

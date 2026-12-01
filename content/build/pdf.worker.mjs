@@ -62073,6 +62073,10 @@ class HighlightAnnotation extends MarkupAnnotation {
     this.data.isEditable = !this.data.noHTML;
     this.data.noHTML = false;
     this.data.opacity = dict.get("CA") || 1;
+    { // pdfNerd: expose /Subj (used as the highlight "Level N")
+      const subj = dict.get("Subj");
+      this.data.subject = typeof subj === "string" ? stringToPDFString(subj) : null;
+    }
     const quadPoints = this.data.quadPoints = getQuadPoints(dict, null);
     if (quadPoints) {
       if (!this.appearance) {
@@ -62108,7 +62112,8 @@ class HighlightAnnotation extends MarkupAnnotation {
       rect,
       rotation,
       user,
-      quadPoints
+      quadPoints,
+      subject
     } = annotation;
     const highlight = oldAnnotation || new Dict(xref);
     highlight.setIfNotExists("Type", Name.get("Annot"));
@@ -62122,6 +62127,7 @@ class HighlightAnnotation extends MarkupAnnotation {
     highlight.setIfArray("C", getPdfColorArray(color));
     highlight.setIfNumber("CA", opacity);
     highlight.setIfDefined("T", stringToAsciiOrUTF16BE(user));
+    highlight.setIfDefined("Subj", stringToAsciiOrUTF16BE(subject)); // pdfNerd
     if (apRef || ap) {
       const n = new Dict(xref);
       highlight.set("AP", n);
