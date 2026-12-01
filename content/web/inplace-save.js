@@ -235,10 +235,12 @@
       // --- Step 1: obtain a writable handle while the user gesture is fresh ---
       let useInPlace = false;
       let pickedNewCopy = false;
+      let fileAccessStage = "checking file access";
       if (typeof window.showSaveFilePicker === "function") {
         try {
           if (fileHandle) {
             // Already have the handle this session: just re-verify access.
+            fileAccessStage = "checking the current file permission";
             if (!(await ensurePermission(fileHandle))) {
               forgetHandle(); // lost permission -> fall back to download
             }
@@ -248,12 +250,14 @@
             // on every visit" (silent saves forever).
             if (docUrlPersistable) {
               let stored = null;
+              fileAccessStage = "loading the remembered file handle";
               try {
                 stored = await idbGet(docUrl);
               } catch (e) {
                 /* IDB unavailable -> behave like a first save */
               }
               if (stored) {
+                fileAccessStage = "checking the remembered file permission";
                 if (await ensurePermission(stored)) {
                   fileHandle = stored;
                 } else {
@@ -265,6 +269,7 @@
             // nearest well-known ancestor folder.
             if (!fileHandle) {
               const startIn = wellKnownDirFor(docUrl);
+              fileAccessStage = "opening the Save As picker";
               fileHandle = await window.showSaveFilePicker({
                 suggestedName: cleanFilename(this._docFilename),
                 ...(startIn ? { startIn } : {}),
@@ -305,9 +310,12 @@
             // User cancelled the picker: do nothing (no stray download).
             return;
           }
-          // Picker failed for another reason (e.g. SecurityError in a cross-origin
-          // frame): fall through to the download path below, which warns the user.
-          console.warn("[in-place save] picker unavailable, downloading:", e);
+          // File access setup failed (permission, picker, or remembered handle):
+          // fall through to the download path and report the precise failing step.
+          console.warn(
+            "[in-place save] " + fileAccessStage + " failed, downloading:",
+            e
+          );
           useInPlace = false;
         }
       }
@@ -316,15 +324,28 @@
       this._saveInProgress = true;
       try {
         await this.pdfScriptingManager.dispatchWillSave();
-        const data = await this.pdfDocument.saveDocument();
+        const annotationStorage = this.pdfDocument.annotationStorage;
+        const hasAnnotationEdits = !!(
+          annotationStorage && annotationStorage.size > 0
+        );
+        const hasPendingPanelChanges =
+          this.pdfDocument.__spdfHasPendingLevelChanges === true;
+        const data =
+          hasAnnotationEdits || hasPendingPanelChanges
+            ? await this.pdfDocument.saveDocument()
+            : await this.pdfDocument.getData();
 
         if (useInPlace && fileHandle) {
+          let writeStage = "checking file write permission";
           try {
             if (!(await ensurePermission(fileHandle))) {
               throw new Error("write permission not granted");
             }
+            writeStage = "creating the writable file stream";
             const writable = await fileHandle.createWritable();
+            writeStage = "writing PDF data";
             await writable.write(data);
+            writeStage = "committing the file";
             await writable.close();
             if (pickedNewCopy) {
               toast(
@@ -339,9 +360,12 @@
               );
             }
           } catch (werr) {
-            console.error("[in-place save] write failed, downloading:", werr);
-            // The file was likely moved/deleted or access revoked: forget the
-            // stored handle so the next save re-establishes it with a picker.
+            console.error(
+              "[in-place save] " + writeStage + " failed, downloading:",
+              werr
+            );
+            // The file may have moved, become locked, or lost write access:
+            // forget the handle so a later save can request a fresh one.
             forgetHandle();
             this.downloadManager.download(
               data,

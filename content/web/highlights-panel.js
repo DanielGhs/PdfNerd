@@ -896,6 +896,9 @@
     }
     item.level = level;
     state.pending.set(item.id, level); // in-memory Subject, applied on save
+    if (state.pdfDoc) {
+      state.pdfDoc.__spdfHasPendingLevelChanges = true;
+    }
     render();
     requestSave();
   }
@@ -970,7 +973,12 @@
       });
       const vp = pageView.viewport;
       quadBoxes(item.quads, item.rect).forEach(function (b) {
-        const r = vp.convertToViewportRectangle(b);
+        // PDF.js 6.1 PageViewport exposes point conversion, not the removed
+        // convertToViewportRectangle() helper. Transform opposite corners;
+        // the viewer's page rotations are right angles, so these define the box.
+        const p1 = vp.convertToViewportPoint(b[0], b[1]);
+        const p2 = vp.convertToViewportPoint(b[2], b[3]);
+        const r = [p1[0], p1[1], p2[0], p2[1]];
         const el = document.createElement("div");
         el.className = "spdf-flash";
         el.style.left = Math.min(r[0], r[2]) + "px";
@@ -1114,6 +1122,7 @@
       return;
     }
     state.pdfDoc = pdfDoc;
+    pdfDoc.__spdfHasPendingLevelChanges = false;
     state.fileItems.clear();
     state.editorItems.clear();
     state.editors.clear();
