@@ -337,16 +337,18 @@
 
         if (useInPlace && fileHandle) {
           let writeStage = "checking file write permission";
+          let writable = null;
           try {
             if (!(await ensurePermission(fileHandle))) {
               throw new Error("write permission not granted");
             }
             writeStage = "creating the writable file stream";
-            const writable = await fileHandle.createWritable();
+            writable = await fileHandle.createWritable();
             writeStage = "writing PDF data";
             await writable.write(data);
             writeStage = "committing the file";
             await writable.close();
+            writable = null;
             if (pickedNewCopy) {
               toast(
                 "Saved as a new file: " +
@@ -360,6 +362,16 @@
               );
             }
           } catch (werr) {
+            if (writable) {
+              try {
+                await writable.abort();
+              } catch (abortError) {
+                console.warn(
+                  "[in-place save] could not abort the failed write stream:",
+                  abortError
+                );
+              }
+            }
             console.error(
               "[in-place save] " + writeStage + " failed, downloading:",
               werr
