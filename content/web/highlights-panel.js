@@ -225,6 +225,9 @@
   function deduplicateText(str) {
     if (!str) return "";
 
+    // Handle duplicated phrases glued together by quotation marks.
+    str = str.replace(/(["“])([^"”]+)["”]\s*\2(["”])/g, "$1$2$3");
+
     // 1. Normalize whitespace
     str = str.replace(/\s+/g, " ").trim();
 
