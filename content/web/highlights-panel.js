@@ -240,7 +240,7 @@
     // 3. Remove repeated word sequences (phrases), ignoring punctuation
     // at token boundaries while preserving the second copy's formatting.
     function comparisonToken(token) {
-      return token.replace(/^[^\\p{L}\\p{N}_]+|[^\\p{L}\\p{N}_]+$/gu, "");
+      return token.replace(/^[^\p{L}\p{N}_]+|[^\p{L}\p{N}_]+$/gu, "");
     }
 
     let words = str.split(" ");
