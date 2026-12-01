@@ -529,3 +529,39 @@ body.spdf-hover-mark .textLayer {
     100%    { opacity: 0; }
   }
 }
+
+/* --- Expandable highlight text ------------------------------------------ */
+.spdf-text.spdf-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  white-space: pre-wrap;
+  overflow: visible;
+}
+
+.spdf-expand-toggle {
+  flex: 0 0 auto;
+  margin-inline-start: 1px;
+  padding: 2px 3px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.2;
+  opacity: 0.45;
+  cursor: pointer;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.spdf-expand-toggle:hover {
+  opacity: 0.9;
+  background: var(--button-hover-color, rgba(0, 0, 0, 0.12));
+}
+
+.spdf-expand-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring-color, #0060df);
+  outline-offset: -2px;
+  opacity: 1;
+}

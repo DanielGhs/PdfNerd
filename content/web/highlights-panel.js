@@ -48,10 +48,10 @@
   // Raise it (e.g. 3) to make deeper levels foldable as well.
   const FOLDABLE_MAX_LEVEL = 1;
   // Save through pdfNerd's in-place save as soon as a level is changed.
-  const AUTO_SAVE_ON_LEVEL_CHANGE = true;
+  const AUTO_SAVE_ON_LEVEL_CHANGE = false;
   const SAVE_DEBOUNCE_MS = 350;
   const RENDER_DEBOUNCE_MS = 60;
-  const MAX_LABEL_CHARS = 160;
+  const MAX_LABEL_CHARS = 2000;
   const FLASH_PAGE_WAIT_MS = 1200;
   const SCROLL_CONTEXT_PT = 80; // PDF units of context shown above the target.
   const OPEN_PREF_KEY = "spdfHighlightsPanelOpen";
@@ -84,6 +84,7 @@
     // annotation id | editor key -> level changed in this session.
     pending: new Map(),
     collapsed: new Set(),
+    expanded: new Set(),
     textCache: new Map(), // pageIndex -> Promise<text items>
     byId: new Map(), // id -> item (current render)
     rowEls: new Map(), // id -> <li> (current render)
@@ -646,7 +647,22 @@
     text.textContent = label(item);
     text.title =
       (item.text || label(item)) + "\n(page " + (item.pageIndex + 1) + ")";
+    const isExpanded = state.expanded.has(item.id);
+    if (isExpanded) {
+      text.classList.add("spdf-expanded");
+    }
     row.appendChild(text);
+
+    if (item.text && item.text.length > 50) {
+      const expandToggle = document.createElement("button");
+      expandToggle.type = "button";
+      expandToggle.className = "spdf-expand-toggle";
+      expandToggle.textContent = isExpanded ? "><" : "<>";
+      expandToggle.title = isExpanded ? "Collapse highlight text" : "Expand highlight text";
+      expandToggle.setAttribute("aria-label", expandToggle.title);
+      expandToggle.setAttribute("aria-expanded", isExpanded ? "true" : "false");
+      row.appendChild(expandToggle);
+    }
 
     const page = document.createElement("span");
     page.className = "spdf-page";
@@ -866,6 +882,23 @@
       return;
     }
     const id = li.dataset.spdfId;
+    const expandToggle = evt.target.closest(".spdf-expand-toggle");
+    if (expandToggle) {
+      const text = li.querySelector(":scope > .spdf-row .spdf-text");
+      if (text) {
+        const expanded = text.classList.toggle("spdf-expanded");
+        if (expanded) {
+          state.expanded.add(id);
+        } else {
+          state.expanded.delete(id);
+        }
+        expandToggle.textContent = expanded ? "><" : "<>";
+        expandToggle.title = expanded ? "Collapse highlight text" : "Expand highlight text";
+        expandToggle.setAttribute("aria-label", expandToggle.title);
+        expandToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+      }
+      return;
+    }
     if (evt.target.closest(".spdf-fold")) {
       if (state.collapsed.has(id)) {
         state.collapsed.delete(id);
@@ -943,6 +976,7 @@
     state.editors.clear();
     state.pending.clear();
     state.collapsed.clear();
+    state.expanded.clear();
     state.textCache.clear();
     state.activeId = null;
     hookStorage(pdfDoc.annotationStorage);
