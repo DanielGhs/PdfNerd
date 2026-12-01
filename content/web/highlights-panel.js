@@ -92,6 +92,12 @@
     rowEls: new Map(), // id -> <li> (current render)
     foldableIds: [],
     activeId: null,
+    // A complete preorder of highlight IDs when the user has manually sorted.
+    customOrder: [],
+    orderStorageKey: null,
+    draggedId: null,
+    dropTargetId: null,
+    dropPosition: null,
     renderTimer: null,
     saveTimer: null,
     saving: false,
@@ -100,6 +106,92 @@
 
   const els = {};
   let initialized = false;
+
+  // --- Per-document manual ordering ----------------------------------------
+
+  function getOrderStorageKey(pdfDoc) {
+    let identity = "";
+
+    // PDF.js fingerprints identify the document independently of viewer
+    // navigation (page/zoom fragments) and are preferred over the viewer URL.
+    try {
+      const fingerprints = pdfDoc && pdfDoc.fingerprints;
+      if (Array.isArray(fingerprints) && fingerprints[0]) {
+        identity = "fingerprint:" + String(fingerprints[0]);
+      }
+    } catch (e) {
+      /* fall back to the document URL */
+    }
+
+    if (!identity) {
+      let documentUrl = state.app && state.app.url;
+      if (typeof documentUrl !== "string" || !documentUrl) {
+        try {
+          const viewerUrl = new URL(window.location.href);
+          documentUrl = viewerUrl.searchParams.get("file") || viewerUrl.href;
+        } catch (e) {
+          documentUrl = window.location.href;
+        }
+      }
+
+      try {
+        const parsed = new URL(documentUrl, window.location.href);
+        parsed.hash = "";
+        identity = "url:" + parsed.href;
+      } catch (e) {
+        identity = "url:" + String(documentUrl).split("#")[0];
+      }
+    }
+
+    return identity
+      ? "spdfHighlightsOrder:" + encodeURIComponent(identity)
+      : null;
+  }
+
+  function loadCustomOrder(pdfDoc) {
+    state.customOrder = [];
+    state.orderStorageKey = getOrderStorageKey(pdfDoc);
+    if (!state.orderStorageKey) {
+      return;
+    }
+
+    try {
+      const stored = localStorage.getItem(state.orderStorageKey);
+      if (!stored) {
+        return;
+      }
+      const parsed = JSON.parse(stored);
+      if (Array.isArray(parsed)) {
+        const seen = new Set();
+        state.customOrder = parsed.filter(function (id) {
+          if (typeof id !== "string" || !id || seen.has(id)) {
+            return false;
+          }
+          seen.add(id);
+          return true;
+        });
+      }
+    } catch (e) {
+      // Storage may be disabled or contain malformed data; use auto order.
+      state.customOrder = [];
+    }
+  }
+
+  function saveCustomOrder() {
+    if (!state.orderStorageKey) {
+      return false;
+    }
+    try {
+      localStorage.setItem(
+        state.orderStorageKey,
+        JSON.stringify(state.customOrder)
+      );
+      return true;
+    } catch (e) {
+      console.warn("[highlights] could not save manual order:", e);
+      return false;
+    }
+  }
 
   // --- Pure helpers (also exported for tests) ------------------------------
 
@@ -641,7 +733,39 @@
     state.editorItems.forEach(function (item) {
       items.push(item);
     });
-    return sortItemsMultiColumn(items);
+    const automaticOrder = sortItemsMultiColumn(items);
+    if (!state.customOrder.length) {
+      return automaticOrder;
+    }
+
+    const byId = new Map();
+    automaticOrder.forEach(function (item) {
+      byId.set(item.id, item);
+    });
+
+    const ordered = [];
+    const retainedIds = [];
+    const seen = new Set();
+
+    // Existing IDs follow the user's saved preorder. Stale IDs (deleted
+    // highlights) are discarded, while genuinely new items retain their
+    // automatic multi-column order at the end.
+    state.customOrder.forEach(function (id) {
+      const item = byId.get(id);
+      if (item && !seen.has(id)) {
+        ordered.push(item);
+        retainedIds.push(id);
+        seen.add(id);
+      }
+    });
+    automaticOrder.forEach(function (item) {
+      if (!seen.has(item.id)) {
+        ordered.push(item);
+      }
+    });
+
+    state.customOrder = retainedIds;
+    return ordered;
   }
 
   // --- Rendering -----------------------------------------------------------
@@ -669,6 +793,7 @@
     li.setAttribute("role", "treeitem");
     li.setAttribute("aria-level", String(item.level));
     li.dataset.spdfId = item.id;
+    li.draggable = true;
     state.rowEls.set(item.id, li);
 
     const foldable = item.level <= FOLDABLE_MAX_LEVEL && node.children.length > 0;
@@ -687,6 +812,14 @@
 
     const row = document.createElement("div");
     row.className = "spdf-row";
+
+    const dragHandle = document.createElement("span");
+    dragHandle.className = "spdf-drag-handle";
+    dragHandle.textContent = "⠿";
+    dragHandle.title = "Drag to reorder";
+    dragHandle.setAttribute("aria-hidden", "true");
+    dragHandle.draggable = true;
+    row.appendChild(dragHandle);
 
     if (foldable) {
       const fold = document.createElement("button");
@@ -1019,6 +1152,202 @@
     }
   }
 
+  // Return every item in the rendered tree in preorder. This gives drag/drop
+  // a complete order, including any newly-created items not yet persisted.
+  function flattenRenderedIds(listElement) {
+    const ids = [];
+
+    function visit(list) {
+      Array.from(list.children).forEach(function (li) {
+        if (!li.classList || !li.classList.contains("spdf-hl")) {
+          return;
+        }
+        if (li.dataset.spdfId) {
+          ids.push(li.dataset.spdfId);
+        }
+        const childList = Array.from(li.children).find(function (child) {
+          return child.classList && child.classList.contains("spdf-children");
+        });
+        if (childList) {
+          visit(childList);
+        }
+      });
+    }
+
+    visit(listElement);
+    return ids;
+  }
+
+  function getSubtreeIds(li) {
+    if (!li) {
+      return [];
+    }
+    return [li].concat(
+      Array.from(li.querySelectorAll(".spdf-hl"))
+    ).map(function (node) {
+      return node.dataset.spdfId;
+    }).filter(Boolean);
+  }
+
+  function clearDropIndicators() {
+    if (!els.list) {
+      return;
+    }
+    els.list.querySelectorAll(".spdf-drag-over-top, .spdf-drag-over-bottom")
+      .forEach(function (li) {
+        li.classList.remove("spdf-drag-over-top", "spdf-drag-over-bottom");
+      });
+    state.dropTargetId = null;
+    state.dropPosition = null;
+  }
+
+  function clearDragState() {
+    if (els.list) {
+      els.list.querySelectorAll(".spdf-dragging")
+        .forEach(function (li) {
+          li.classList.remove("spdf-dragging");
+        });
+    }
+    clearDropIndicators();
+    state.draggedId = null;
+  }
+
+  function onListDragStart(evt) {
+    const handle = evt.target && evt.target.closest
+      ? evt.target.closest(".spdf-drag-handle")
+      : null;
+    if (!handle) {
+      // The <li> is draggable for native drag support, but dragging must
+      // begin on the handle so the other row controls remain usable.
+      evt.preventDefault();
+      return;
+    }
+
+    const li = handle.closest(".spdf-hl");
+    if (!li || !li.dataset.spdfId) {
+      evt.preventDefault();
+      return;
+    }
+
+    clearDragState();
+    state.draggedId = li.dataset.spdfId;
+    li.classList.add("spdf-dragging");
+
+    if (evt.dataTransfer) {
+      try {
+        evt.dataTransfer.effectAllowed = "move";
+        evt.dataTransfer.setData("text/plain", state.draggedId);
+      } catch (e) {
+        /* browser drag may still proceed without custom data */
+      }
+    }
+  }
+
+  function onListDragOver(evt) {
+    if (!state.draggedId) {
+      return;
+    }
+
+    const targetLi = evt.target && evt.target.closest
+      ? evt.target.closest(".spdf-hl")
+      : null;
+    const sourceLi = state.rowEls.get(state.draggedId);
+
+    // Restrict reordering to siblings. Moving an item to a different parent
+    // would change its semantic Level 1-4 hierarchy.
+    if (
+      !sourceLi ||
+      !targetLi ||
+      targetLi === sourceLi ||
+      sourceLi.parentElement !== targetLi.parentElement
+    ) {
+      clearDropIndicators();
+      return;
+    }
+
+    evt.preventDefault();
+    const rect = targetLi.getBoundingClientRect();
+    const position = evt.clientY < rect.top + rect.height / 2 ? "top" : "bottom";
+    clearDropIndicators();
+    targetLi.classList.add(
+      position === "top" ? "spdf-drag-over-top" : "spdf-drag-over-bottom"
+    );
+    state.dropTargetId = targetLi.dataset.spdfId;
+    state.dropPosition = position;
+
+    if (evt.dataTransfer) {
+      evt.dataTransfer.dropEffect = "move";
+    }
+  }
+
+  function onListDrop(evt) {
+    if (!state.draggedId) {
+      return;
+    }
+
+    const targetLi = evt.target && evt.target.closest
+      ? evt.target.closest(".spdf-hl")
+      : null;
+    const sourceLi = state.rowEls.get(state.draggedId);
+
+    if (
+      !sourceLi ||
+      !targetLi ||
+      targetLi === sourceLi ||
+      sourceLi.parentElement !== targetLi.parentElement
+    ) {
+      clearDragState();
+      return;
+    }
+
+    evt.preventDefault();
+
+    const movingIds = getSubtreeIds(sourceLi);
+    const targetIds = getSubtreeIds(targetLi);
+    const movingSet = new Set(movingIds);
+    const currentOrder = flattenRenderedIds(els.list);
+    const remaining = currentOrder.filter(function (id) {
+      return !movingSet.has(id);
+    });
+
+    const rect = targetLi.getBoundingClientRect();
+    const dropBefore = evt.clientY < rect.top + rect.height / 2;
+    const boundaryId = dropBefore
+      ? targetLi.dataset.spdfId
+      : targetIds[targetIds.length - 1];
+    const boundaryIndex = remaining.indexOf(boundaryId);
+
+    if (boundaryIndex < 0 || !movingIds.length) {
+      clearDragState();
+      return;
+    }
+
+    const insertionIndex = dropBefore ? boundaryIndex : boundaryIndex + 1;
+    const nextOrder = remaining.slice();
+    nextOrder.splice.apply(nextOrder, [insertionIndex, 0].concat(movingIds));
+
+    const unchanged = nextOrder.length === currentOrder.length &&
+      nextOrder.every(function (id, index) {
+        return id === currentOrder[index];
+      });
+
+    if (!unchanged) {
+      // Store a complete preorder. A parent's descendants travel with it as
+      // one contiguous block, so buildTree() reconstructs the same hierarchy.
+      state.customOrder = nextOrder;
+      saveCustomOrder();
+    }
+
+    clearDragState();
+    if (!unchanged) {
+      render();
+    }
+  }
+
+  function onListDragEnd() {
+    clearDragState();
+  }
+
   function onListClick(evt) {
     const li = evt.target.closest && evt.target.closest(".spdf-hl");
     if (!li) {
@@ -1136,6 +1465,7 @@
     state.copyTimers.clear();
     state.textCache.clear();
     state.activeId = null;
+    loadCustomOrder(pdfDoc);
     hookStorage(pdfDoc.annotationStorage);
     wrapSaveDocument(pdfDoc);
     loadFileHighlights(pdfDoc);
@@ -1183,6 +1513,10 @@
     }
     els.list.addEventListener("click", onListClick);
     els.list.addEventListener("change", onListChange);
+    els.list.addEventListener("dragstart", onListDragStart);
+    els.list.addEventListener("dragover", onListDragOver);
+    els.list.addEventListener("drop", onListDrop);
+    els.list.addEventListener("dragend", onListDragEnd);
 
     const bus = app.eventBus;
     bus.on("documentloaded", onDocumentLoaded);
