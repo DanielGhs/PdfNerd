@@ -234,6 +234,9 @@
     // 2. Remove duplicate punctuation (e.g. "; ;" -> ";")
     str = str.replace(/([^\w\s])\s+\1/g, "$1");
 
+    // Remove unnecessary spaces before punctuation.
+    str = str.replace(/\s+([,;:.!?])/g, "$1");
+
     // 3. Remove repeated word sequences (phrases)
     let words = str.split(" ");
     let i = 0;
