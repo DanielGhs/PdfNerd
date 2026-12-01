@@ -627,3 +627,7 @@ body.spdf-hover-mark .textLayer {
   box-sizing: border-box;
   border-bottom: 2px solid #0060df;
 }
+.spdf-drag-into {
+  outline: 2px dashed #0060df;
+  outline-offset: -3px;
+}
