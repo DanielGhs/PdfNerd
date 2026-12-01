@@ -594,3 +594,36 @@ body.spdf-hover-mark .textLayer {
   outline-offset: -2px;
   opacity: 1;
 }
+
+/* --- Highlights panel drag-and-drop ordering ---------------------------- */
+.spdf-drag-handle {
+  display: inline-flex;
+  flex: 0 0 14px;
+  align-items: center;
+  justify-content: center;
+  margin-inline-end: 1px;
+  color: var(--toolbar-icon-bg-color, #888);
+  font-size: 16px;
+  line-height: 1;
+  opacity: 0.55;
+  cursor: grab;
+  user-select: none;
+}
+.spdf-drag-handle:hover {
+  color: var(--main-color, #222);
+  opacity: 1;
+}
+.spdf-dragging {
+  opacity: 0.4;
+}
+.spdf-dragging .spdf-drag-handle {
+  cursor: grabbing;
+}
+.spdf-drag-over-top {
+  box-sizing: border-box;
+  border-top: 2px solid #0060df;
+}
+.spdf-drag-over-bottom {
+  box-sizing: border-box;
+  border-bottom: 2px solid #0060df;
+}
